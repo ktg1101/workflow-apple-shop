@@ -1,0 +1,588 @@
+{
+  "id": "nhmWf01Ingest",
+  "name": "NHM | WF-01 Ingest events",
+  "nodes": [
+    {
+      "id": "60615f91-4378-4037-be58-d2e184f87d3e",
+      "name": "Every 10 min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 10
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "dd9620e5-7e6d-49f5-9c0a-026afa07d8cd",
+      "name": "Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "2f41f2e7-4f4c-4d8e-b1cf-a37a1bd65550",
+              "name": "posthog_host",
+              "value": "https://us.posthog.com",
+              "type": "string"
+            },
+            {
+              "id": "99cc183e-f666-4397-aa94-600386c2378c",
+              "name": "project_id",
+              "value": "785956",
+              "type": "string"
+            },
+            {
+              "id": "3c146a71-b5df-4ba1-8693-238ecfc55393",
+              "name": "shop_host",
+              "value": "apple-shop-cyan.vercel.app",
+              "type": "string"
+            },
+            {
+              "id": "9ae19c17-3457-4974-9360-0dc6616aaf29",
+              "name": "page_size",
+              "value": 2000,
+              "type": "number"
+            },
+            {
+              "id": "6f834295-3d47-4592-8af0-c876f9773b4c",
+              "name": "overlap_min",
+              "value": 15,
+              "type": "number"
+            },
+            {
+              "id": "46d08c1c-c783-477b-b20f-e94769d1b19f",
+              "name": "lag_min",
+              "value": 2,
+              "type": "number"
+            },
+            {
+              "id": "73773f0c-b112-45c9-afa4-f362c6d68a3e",
+              "name": "max_window_h",
+              "value": 24,
+              "type": "number"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "0a332c4b-b147-4aa7-8655-c32be9dc6873",
+      "name": "Acquire lock",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "update raw.sync_state set locked_until = now() + interval '8 minutes', locked_by = $1 where source = 'posthog_hogql' and (locked_until is null or locked_until < now()) returning watermark;",
+        "options": {
+          "queryReplacement": "={{ String($execution.id) }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "dtbPg01",
+          "name": "dtb-n8n-ingest"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "6d9b0490-a8ee-4a1f-9353-04f60fa0b22e",
+      "name": "Got lock?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "842c371c-5d93-4fdd-b479-98fc9cacef1e",
+              "leftValue": "={{ $json.watermark }}",
+              "operator": {
+                "type": "string",
+                "operation": "exists",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "3d0e9c0e-dfde-436c-b404-67855167e91b",
+      "name": "Compute window",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        -60
+      ],
+      "parameters": {
+        "jsCode": "const c=$('Config').first().json;\nconst wm=new Date($json.watermark);\nconst start=new Date(wm.getTime()-c.overlap_min*60000);\nconst cap=new Date(start.getTime()+c.max_window_h*3600000);\nconst lim=new Date(Date.now()-c.lag_min*60000);\nconst end=new Date(Math.min(lim.getTime(),cap.getTime()));\nif(end<=start) return [];   // chưa có cửa sổ mới\nreturn [{json:{...c,start:start.toISOString(),end:end.toISOString(),offset:0}}];"
+      }
+    },
+    {
+      "id": "8eb2e91d-2286-414a-952c-f78f9661d37f",
+      "name": "Called by WF-04",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        260
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "3de60206-47fe-444b-bdfe-bceec0f87376",
+      "name": "Config (manual)",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        240,
+        260
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "229ff2d6-2359-4611-8581-ffec9446af1c",
+              "name": "posthog_host",
+              "value": "https://us.posthog.com",
+              "type": "string"
+            },
+            {
+              "id": "99dc94cf-f999-4957-b176-dffcbf03ea01",
+              "name": "project_id",
+              "value": "785956",
+              "type": "string"
+            },
+            {
+              "id": "5ae11dc1-b21a-4b79-909e-a2d5dbd55596",
+              "name": "shop_host",
+              "value": "apple-shop-cyan.vercel.app",
+              "type": "string"
+            },
+            {
+              "id": "961b4cf8-bca7-4601-b88f-b83a595b7403",
+              "name": "page_size",
+              "value": 2000,
+              "type": "number"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "009b18ef-43e5-4369-a151-0730d4d9c086",
+      "name": "Manual window",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        260
+      ],
+      "parameters": {
+        "jsCode": "const iso=/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$/;\nconst {start,end}=$json;\nif(!iso.test(start||'')||!iso.test(end||'')) throw new Error('start/end phải là ISO UTC, ví dụ 2026-12-15T00:00:00.000Z');\nreturn [{json:{...$json,offset:0}}];"
+      }
+    },
+    {
+      "id": "bce5aeaf-2980-40a6-9380-76308068fde9",
+      "name": "Prepare page",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        100
+      ],
+      "parameters": {
+        "jsCode": "const s=$json;\nconst iso=/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$/;\nif(!iso.test(s.start)||!iso.test(s.end)) throw new Error('window không hợp lệ');\nif(!/^[A-Za-z0-9.-]+$/.test(s.shop_host)) throw new Error('shop_host không hợp lệ');\nconst hogql=`SELECT toString(uuid) AS uuid, event, distinct_id, toString(timestamp) AS timestamp, properties\nFROM events\nWHERE timestamp >= parseDateTimeBestEffort('${s.start}')\n  AND timestamp < parseDateTimeBestEffort('${s.end}')\n  AND properties.$host = '${s.shop_host}'\nORDER BY timestamp ASC, uuid ASC\nLIMIT ${Number(s.page_size)} OFFSET ${Number(s.offset)}`;\nreturn [{json:{...s,hogql}}];"
+      }
+    },
+    {
+      "id": "1f12510b-8eeb-40fd-9970-b71881152c3e",
+      "name": "Fetch events page",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1440,
+        100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.posthog_host }}/api/projects/{{ $('Config').first().json.project_id }}/query/",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({query:{kind:'HogQLQuery',query:$json.hogql}}) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "posthogRead01",
+          "name": "posthog-read"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "a5a6edfd-c55c-4acc-a490-34cb6cebd5e3",
+      "name": "Map rows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        100
+      ],
+      "parameters": {
+        "jsCode": "const s=$('Prepare page').last().json;\nconst cols=$json.columns||[]; const rows=$json.results||[];\nconst events=rows.map(r=>{const o={}; cols.forEach((c,i)=>o[c]=r[i]);\n  if(typeof o.properties==='string'){ try{o.properties=JSON.parse(o.properties);}catch(e){o.properties={};} }\n  return o;});\nreturn [{json:{events,start:s.start,end:s.end,offset:s.offset,page_size:s.page_size,is_last:rows.length<s.page_size,count:rows.length}}];"
+      }
+    },
+    {
+      "id": "acfe34ef-39b7-4657-b7c4-1409199276f6",
+      "name": "Ingest page",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1920,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select raw.ingest_posthog_events($1::jsonb,$2::timestamptz,nullif($3,'')::timestamptz,'posthog_hogql') as r;",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.events),$json.start,$json.is_last?$json.end:''] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "dtbPg01",
+          "name": "dtb-n8n-ingest"
+        }
+      }
+    },
+    {
+      "id": "234214d2-221f-43d4-b55f-6c0c1d1c73e4",
+      "name": "More pages?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2160,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "cd5eac73-9119-4d4f-8fc6-98e2b4466449",
+              "leftValue": "={{ $('Map rows').last().json.is_last }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "0a26beba-0d6e-42af-81eb-e6dc1fb23c6f",
+      "name": "Next page",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        320
+      ],
+      "parameters": {
+        "jsCode": "const s=$('Prepare page').last().json;\nconst {hogql,...rest}=s;\nreturn [{json:{...rest,offset:Number(s.offset)+Number(s.page_size)}}];"
+      }
+    },
+    {
+      "id": "2fe353e5-7b46-4733-94f4-f30a380c6a22",
+      "name": "Release lock",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2400,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "with r as (update raw.sync_state set locked_until = null, locked_by = null where source = 'posthog_hogql' and locked_by = $1 returning 1) insert into ops.pipeline_runs(workflow,status,finished_at,detail) values ('WF-01','ok',now(),jsonb_build_object('window_end',$2::text));",
+        "options": {
+          "queryReplacement": "={{ [String($execution.id), $('Map rows').last().json.end] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "dtbPg01",
+          "name": "dtb-n8n-ingest"
+        }
+      }
+    },
+    {
+      "id": "3baf5c46-c2e4-40df-8423-d028cba07c1f",
+      "name": "Run WF-02",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        2640,
+        100
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "nhmWf02Transform",
+          "mode": "id",
+          "cachedResultName": "NHM | WF-02 Transform and aggregate"
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every 10 min": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "Acquire lock",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Acquire lock": {
+      "main": [
+        [
+          {
+            "node": "Got lock?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Got lock?": {
+      "main": [
+        [
+          {
+            "node": "Compute window",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute window": {
+      "main": [
+        [
+          {
+            "node": "Prepare page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Called by WF-04": {
+      "main": [
+        [
+          {
+            "node": "Config (manual)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config (manual)": {
+      "main": [
+        [
+          {
+            "node": "Manual window",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual window": {
+      "main": [
+        [
+          {
+            "node": "Prepare page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare page": {
+      "main": [
+        [
+          {
+            "node": "Fetch events page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch events page": {
+      "main": [
+        [
+          {
+            "node": "Map rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Map rows": {
+      "main": [
+        [
+          {
+            "node": "Ingest page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ingest page": {
+      "main": [
+        [
+          {
+            "node": "More pages?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "More pages?": {
+      "main": [
+        [
+          {
+            "node": "Next page",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Release lock",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Next page": {
+      "main": [
+        [
+          {
+            "node": "Prepare page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Release lock": {
+      "main": [
+        [
+          {
+            "node": "Run WF-02",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Ho_Chi_Minh",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": true,
+    "errorWorkflow": "nhmWf05Alert"
+  },
+  "tags": [
+    {
+      "name": "northern-heatmap"
+    },
+    {
+      "name": "prod"
+    }
+  ],
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

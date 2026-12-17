@@ -1,0 +1,488 @@
+{
+  "id": "nhmWf04Reconcile",
+  "name": "NHM | WF-04 Reconcile",
+  "nodes": [
+    {
+      "id": "bd79bc67-ae0b-4910-9480-e9869dbe81ea",
+      "name": "Every night 02:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 2 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "812679df-ec02-42fe-a5d6-ff677867a727",
+      "name": "Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "e22cd46d-f59a-4166-a2fc-5fd87c62f794",
+              "name": "posthog_host",
+              "value": "https://us.posthog.com",
+              "type": "string"
+            },
+            {
+              "id": "8308042d-3dd8-4970-bbed-f33a777a3739",
+              "name": "project_id",
+              "value": "785956",
+              "type": "string"
+            },
+            {
+              "id": "323d5da9-e03b-434a-87ae-cabe66c58944",
+              "name": "shop_host",
+              "value": "apple-shop-cyan.vercel.app",
+              "type": "string"
+            },
+            {
+              "id": "ef73097c-be8f-4e61-9119-2c4ba004989e",
+              "name": "page_size",
+              "value": 2000,
+              "type": "number"
+            },
+            {
+              "id": "d1c961ac-638f-42b6-8f2d-122ee1807013",
+              "name": "overlap_min",
+              "value": 15,
+              "type": "number"
+            },
+            {
+              "id": "814209bf-e4c4-418f-aa67-302579809f91",
+              "name": "lag_min",
+              "value": 2,
+              "type": "number"
+            },
+            {
+              "id": "7d62731c-47ac-4528-ba80-1aca36011b39",
+              "name": "max_window_h",
+              "value": 24,
+              "type": "number"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "57d07b8a-55d9-4fa4-bd90-11bb4064718d",
+      "name": "PostHog counts",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.posthog_host }}/api/projects/{{ $('Config').first().json.project_id }}/query/",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({query:{kind:'HogQLQuery',query:\"SELECT toString(toDate(toTimeZone(timestamp,'Asia/Ho_Chi_Minh'))) AS d, event, count() AS n FROM events WHERE properties.$host = '\"+$('Config').first().json.shop_host+\"' AND timestamp > now() - INTERVAL 3 DAY GROUP BY d, event\"}}) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "posthogRead01",
+          "name": "posthog-read"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "5bd190bb-2cd9-48e3-abdb-ecb36f6a6858",
+      "name": "dtb counts",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select analytics.local_date(occurred_at)::text as d, event_name, count(*) as n from core.events where occurred_at > now() - interval '3 days' and site_host = $1 group by 1,2;",
+        "options": {
+          "queryReplacement": "={{ [$('Config').first().json.shop_host] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "dtbPg01",
+          "name": "dtb-n8n-ingest"
+        }
+      }
+    },
+    {
+      "id": "9d534a2d-de24-4d5f-96db-c1ec9a5f91a9",
+      "name": "Compare",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// So tổng event theo ngày (giờ VN), chỉ các ngày đã khép (trước hôm nay)\nconst ph=$('PostHog counts').first().json; const dt=$('dtb counts').all();\nconst today=new Date(Date.now()+7*3600000).toISOString().slice(0,10);\nconst a={}, b={};\nfor(const r of (ph.results||[])){ if(r[0]<today) a[r[0]]=(a[r[0]]||0)+Number(r[2]); }\nfor(const it of dt){ const d=String(it.json.d); if(d<today) b[d]=(b[d]||0)+Number(it.json.n); }\nconst out=[];\nfor(const d of Object.keys(a)){\n  const x=a[d], y=b[d]||0;\n  if(Math.abs(x-y)>Math.max(3,0.005*x)){\n    out.push({json:{day:d,posthog:x,dtb:y,\n      start:new Date(d+'T00:00:00+07:00').toISOString(),\n      end:new Date(new Date(d+'T00:00:00+07:00').getTime()+86400000).toISOString()}});\n  }\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "b3d980de-b441-4fc1-83a9-1c237fcbc3ab",
+      "name": "Any drift?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1200,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "276ffbf9-d2d3-4585-8994-806afc44de06",
+              "leftValue": "={{ $input.all().length }}",
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              },
+              "rightValue": 0
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "580ac2a8-bfbb-4fa8-bb38-db8029ce96d0",
+      "name": "Backfill via WF-01",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1440,
+        0
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "nhmWf01Ingest",
+          "mode": "id",
+          "cachedResultName": "NHM | WF-01 Ingest events"
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "a60e5b38-9d6d-4701-9382-783ce32d1900",
+      "name": "Wait for settle",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1680,
+        0
+      ],
+      "parameters": {
+        "amount": 2,
+        "unit": "minutes"
+      }
+    },
+    {
+      "id": "5171717a-e2f1-4f72-89be-7fc91419fb9d",
+      "name": "PostHog counts (recheck)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1920,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.posthog_host }}/api/projects/{{ $('Config').first().json.project_id }}/query/",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({query:{kind:'HogQLQuery',query:\"SELECT toString(toDate(toTimeZone(timestamp,'Asia/Ho_Chi_Minh'))) AS d, event, count() AS n FROM events WHERE properties.$host = '\"+$('Config').first().json.shop_host+\"' AND timestamp > now() - INTERVAL 3 DAY GROUP BY d, event\"}}) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "posthogRead01",
+          "name": "posthog-read"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "72cfe076-f29d-4a4c-b7f0-727e83f868b0",
+      "name": "dtb counts (recheck)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2160,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select analytics.local_date(occurred_at)::text as d, event_name, count(*) as n from core.events where occurred_at > now() - interval '3 days' and site_host = $1 group by 1,2;",
+        "options": {
+          "queryReplacement": "={{ [$('Config').first().json.shop_host] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "dtbPg01",
+          "name": "dtb-n8n-ingest"
+        }
+      }
+    },
+    {
+      "id": "dc3f9fd9-b7b3-4900-b3bd-e96891b83bc9",
+      "name": "Compare (recheck)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2400,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// So tổng event theo ngày (giờ VN), chỉ các ngày đã khép (trước hôm nay)\nconst ph=$('PostHog counts (recheck)').first().json; const dt=$('dtb counts (recheck)').all();\nconst today=new Date(Date.now()+7*3600000).toISOString().slice(0,10);\nconst a={}, b={};\nfor(const r of (ph.results||[])){ if(r[0]<today) a[r[0]]=(a[r[0]]||0)+Number(r[2]); }\nfor(const it of dt){ const d=String(it.json.d); if(d<today) b[d]=(b[d]||0)+Number(it.json.n); }\nconst out=[];\nfor(const d of Object.keys(a)){\n  const x=a[d], y=b[d]||0;\n  if(Math.abs(x-y)>Math.max(3,0.005*x)){\n    out.push({json:{day:d,posthog:x,dtb:y,\n      start:new Date(d+'T00:00:00+07:00').toISOString(),\n      end:new Date(new Date(d+'T00:00:00+07:00').getTime()+86400000).toISOString()}});\n  }\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "b48d0075-f0fa-464a-8836-010d45ee8ac4",
+      "name": "Still drifting?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2640,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "8a7cbdbd-2019-4b8c-8e62-3c7091e74866",
+              "leftValue": "={{ $input.all().length }}",
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              },
+              "rightValue": 0
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "a57f4727-3f7a-4144-a3a8-2270e5170b15",
+      "name": "Raise error",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        2880,
+        0
+      ],
+      "parameters": {
+        "errorMessage": "={{ 'Reconcile: vẫn lệch sau khi bù — ' + JSON.stringify($input.all().map(i=>i.json.day+': PostHog '+i.json.posthog+' / dtb '+i.json.dtb)) }}"
+      }
+    }
+  ],
+  "connections": {
+    "Every night 02:00": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "PostHog counts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PostHog counts": {
+      "main": [
+        [
+          {
+            "node": "dtb counts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "dtb counts": {
+      "main": [
+        [
+          {
+            "node": "Compare",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compare": {
+      "main": [
+        [
+          {
+            "node": "Any drift?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any drift?": {
+      "main": [
+        [
+          {
+            "node": "Backfill via WF-01",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Backfill via WF-01": {
+      "main": [
+        [
+          {
+            "node": "Wait for settle",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait for settle": {
+      "main": [
+        [
+          {
+            "node": "PostHog counts (recheck)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PostHog counts (recheck)": {
+      "main": [
+        [
+          {
+            "node": "dtb counts (recheck)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "dtb counts (recheck)": {
+      "main": [
+        [
+          {
+            "node": "Compare (recheck)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compare (recheck)": {
+      "main": [
+        [
+          {
+            "node": "Still drifting?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Still drifting?": {
+      "main": [
+        [
+          {
+            "node": "Raise error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Ho_Chi_Minh",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": true,
+    "errorWorkflow": "nhmWf05Alert"
+  },
+  "tags": [
+    {
+      "name": "northern-heatmap"
+    },
+    {
+      "name": "prod"
+    }
+  ],
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

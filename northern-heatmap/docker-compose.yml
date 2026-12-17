@@ -1,0 +1,92 @@
+name: northern-heatmap
+
+# Chạy:  cp .env.example .env  →  điền .env  →  docker compose up -d --build
+# Thành phần: n8n (+ Postgres nội bộ chỉ để n8n lưu workflow) và dashboard Next.js.
+# Dữ liệu phân tích nằm ở Supabase (dự án dtb); migration ở ./supabase/migrations.
+
+x-n8n-db: &n8n-db
+  N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Đặt N8N_ENCRYPTION_KEY trong .env (openssl rand -hex 32)}
+  DB_TYPE: postgresdb
+  DB_POSTGRESDB_HOST: postgres
+  DB_POSTGRESDB_PORT: 5432
+  DB_POSTGRESDB_DATABASE: ${PG_DB:-n8n}
+  DB_POSTGRESDB_USER: ${PG_USER:-n8n}
+  DB_POSTGRESDB_PASSWORD: ${PG_PASSWORD:?Đặt PG_PASSWORD trong .env}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${PG_DB:-n8n}
+      POSTGRES_USER: ${PG_USER:-n8n}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?Đặt PG_PASSWORD trong .env}
+    volumes: [pg_data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-n8n} -d ${PG_DB:-n8n}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Chạy một lần: tạo credential từ .env rồi nhập 5 workflow (đã gắn ID cố định, nên các node gọi nhau đã nối sẵn).
+  n8n-import:
+    image: n8nio/n8n:latest
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        node /scripts/init-credentials.js &&
+        n8n import:credentials --input=/tmp/credentials.json &&
+        rm -f /tmp/credentials.json &&
+        n8n import:workflow --separate --input=/import
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      <<: *n8n-db
+      DTB_DB_HOST: ${DTB_DB_HOST:?Đặt DTB_DB_HOST trong .env}
+      DTB_DB_PORT: ${DTB_DB_PORT:-5432}
+      DTB_DB_NAME: ${DTB_DB_NAME:-postgres}
+      DTB_N8N_USER: ${DTB_N8N_USER:?Đặt DTB_N8N_USER trong .env}
+      DTB_N8N_PASSWORD: ${DTB_N8N_PASSWORD:?Đặt DTB_N8N_PASSWORD trong .env}
+      POSTHOG_PERSONAL_API_KEY: ${POSTHOG_PERSONAL_API_KEY:?Đặt POSTHOG_PERSONAL_API_KEY trong .env}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-465}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_SECURE: ${SMTP_SECURE:-true}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/import:ro
+      - ./n8n/scripts:/scripts:ro
+
+  n8n:
+    image: n8nio/n8n:latest
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      n8n-import: { condition: service_completed_successfully }
+    ports: ["127.0.0.1:5678:5678"]
+    environment:
+      <<: *n8n-db
+      GENERIC_TIMEZONE: Asia/Ho_Chi_Minh
+      TZ: Asia/Ho_Chi_Minh
+      N8N_SECURE_COOKIE: "false"   # chỉ dùng localhost (http). Bật lại khi đặt sau HTTPS.
+    volumes: [n8n_data:/home/node/.n8n]
+
+  dashboard:
+    build:
+      context: ./dashboard
+      args:
+        NEXT_PUBLIC_SUPABASE_URL: ${NEXT_PUBLIC_SUPABASE_URL:?Đặt NEXT_PUBLIC_SUPABASE_URL trong .env}
+        NEXT_PUBLIC_SUPABASE_ANON_KEY: ${NEXT_PUBLIC_SUPABASE_ANON_KEY:?Đặt NEXT_PUBLIC_SUPABASE_ANON_KEY trong .env}
+    restart: unless-stopped
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      NEXT_PUBLIC_SUPABASE_URL: ${NEXT_PUBLIC_SUPABASE_URL}
+      NEXT_PUBLIC_SUPABASE_ANON_KEY: ${NEXT_PUBLIC_SUPABASE_ANON_KEY}
+      DASHBOARD_DB_URL: ${DASHBOARD_DB_URL:?Đặt DASHBOARD_DB_URL trong .env}
+      ALLOWED_EMAILS: ${ALLOWED_EMAILS:?Đặt ALLOWED_EMAILS trong .env}
+
+volumes:
+  pg_data:
+  n8n_data:

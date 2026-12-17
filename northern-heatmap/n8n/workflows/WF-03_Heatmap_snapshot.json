@@ -1,0 +1,367 @@
+{
+  "id": "nhmWf03Heatmap",
+  "name": "NHM | WF-03 Heatmap snapshot",
+  "nodes": [
+    {
+      "id": "0e24079a-19ef-4575-ad14-f38bab217b96",
+      "name": "Every hour",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1,
+              "triggerAtMinute": 7
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "2de4537a-9c64-49f1-9d19-31ab2af68923",
+      "name": "Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "a933f6ce-e24d-425a-bdf4-d6902342d7b2",
+              "name": "posthog_host",
+              "value": "https://us.posthog.com",
+              "type": "string"
+            },
+            {
+              "id": "3c781426-0e50-43e2-a78d-1d65c5ac6815",
+              "name": "project_id",
+              "value": "785956",
+              "type": "string"
+            },
+            {
+              "id": "5bfde226-f5e4-4ffa-ac22-d10a22015e20",
+              "name": "shop_host",
+              "value": "apple-shop-cyan.vercel.app",
+              "type": "string"
+            },
+            {
+              "id": "26ba1f2e-d4df-4c08-9439-4fa407d72629",
+              "name": "page_size",
+              "value": 2000,
+              "type": "number"
+            },
+            {
+              "id": "26b6e9f1-f497-4e48-b47e-91415e6766ef",
+              "name": "overlap_min",
+              "value": 15,
+              "type": "number"
+            },
+            {
+              "id": "e9b31f27-66a0-47e4-aa36-24a55d9e04c4",
+              "name": "lag_min",
+              "value": 2,
+              "type": "number"
+            },
+            {
+              "id": "623a1446-f813-4eea-acd2-18a8c4d40aac",
+              "name": "max_window_h",
+              "value": 24,
+              "type": "number"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "0e24f79e-f497-4abf-b7c4-7a3fc0369258",
+      "name": "List pages",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select page_url from core.pages where page_host = $1 order by page_url;",
+        "options": {
+          "queryReplacement": "={{ [$json.shop_host] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "dtbPg01",
+          "name": "dtb-n8n-ingest"
+        }
+      }
+    },
+    {
+      "id": "65691321-7d83-495e-94f2-0a10a1aa0480",
+      "name": "Expand combos",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const c=$('Config').first().json;\nconst dev={desktop:{min:1024,max:4000},mobile:{min:0,max:767}};\nconst out=[];\nfor(const it of $input.all()){\n  for(const d of Object.keys(dev)) for(const type of ['click','scrolldepth']){\n    out.push({json:{url:it.json.page_url,device:d,type,vmin:dev[d].min,vmax:dev[d].max,posthog_host:c.posthog_host,project_id:c.project_id}});\n  }\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "14e829f1-3dc7-48d4-a3e7-f9785fdff23c",
+      "name": "One by one",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        960,
+        0
+      ],
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      }
+    },
+    {
+      "id": "40502f71-24af-44b6-9fb3-13f7a97bd8d6",
+      "name": "Fetch heatmap",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1200,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.posthog_host }}/api/environments/{{ $json.project_id }}/heatmaps/",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "type",
+              "value": "={{ $json.type }}"
+            },
+            {
+              "name": "date_from",
+              "value": "-1d"
+            },
+            {
+              "name": "url_exact",
+              "value": "={{ $json.url }}"
+            },
+            {
+              "name": "viewport_width_min",
+              "value": "={{ $json.vmin }}"
+            },
+            {
+              "name": "viewport_width_max",
+              "value": "={{ $json.vmax }}"
+            },
+            {
+              "name": "aggregation",
+              "value": "total_count"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "posthogRead01",
+          "name": "posthog-read"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "77336ab6-2312-4828-a275-64d7108f66ae",
+      "name": "Wrap snapshot",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const m=$('One by one').last().json;\nreturn [{json:{type:m.type,date_from:'-1d',payload:JSON.stringify({url:m.url,device:m.device,type:m.type,response:$json})}}];"
+      }
+    },
+    {
+      "id": "39ec9b0c-7f48-4f01-899f-43caab4f7f7b",
+      "name": "Save snapshot",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1680,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select raw.ingest_heatmap_snapshot($1,$2,$3::jsonb);",
+        "options": {
+          "queryReplacement": "={{ [$json.type,$json.date_from,$json.payload] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "dtbPg01",
+          "name": "dtb-n8n-ingest"
+        }
+      }
+    },
+    {
+      "id": "427d36b9-2a52-4792-bb7a-37547d95af40",
+      "name": "Wait 1 s",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1920,
+        0
+      ],
+      "parameters": {
+        "amount": 1,
+        "unit": "seconds"
+      }
+    }
+  ],
+  "connections": {
+    "Every hour": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "List pages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List pages": {
+      "main": [
+        [
+          {
+            "node": "Expand combos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Expand combos": {
+      "main": [
+        [
+          {
+            "node": "One by one",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One by one": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Fetch heatmap",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch heatmap": {
+      "main": [
+        [
+          {
+            "node": "Wrap snapshot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wrap snapshot": {
+      "main": [
+        [
+          {
+            "node": "Save snapshot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save snapshot": {
+      "main": [
+        [
+          {
+            "node": "Wait 1 s",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait 1 s": {
+      "main": [
+        [
+          {
+            "node": "One by one",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Ho_Chi_Minh",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": true,
+    "errorWorkflow": "nhmWf05Alert"
+  },
+  "tags": [
+    {
+      "name": "northern-heatmap"
+    },
+    {
+      "name": "prod"
+    }
+  ],
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

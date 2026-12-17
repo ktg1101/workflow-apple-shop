@@ -1,0 +1,219 @@
+{
+  "id": "nhmWf05Alert",
+  "name": "NHM | WF-05 Alert",
+  "nodes": [
+    {
+      "id": "1e4b12b5-1346-4ad3-9c17-cd74922704c1",
+      "name": "On workflow error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "a2b0a329-ae72-4934-8dd0-3f55c13dba3c",
+      "name": "Format error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const e=$json;\nconst wf=(e.workflow&&e.workflow.name)||'?';\nconst node=(e.execution&&e.execution.lastNodeExecuted)||'?';\nconst msg=String((e.execution&&e.execution.error&&e.execution.error.message)||'').slice(0,300);\nreturn [{json:{severity:'error',workflow:wf,message:`Lỗi ${wf} tại node \"${node}\": ${msg}`,url:(e.execution&&e.execution.url)||''}}];"
+      }
+    },
+    {
+      "id": "012e8512-7787-4d83-81e9-cc19537cf305",
+      "name": "Every 15 min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        240
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "b8400c9b-076e-423d-9710-875d2a6a4e99",
+      "name": "Health check",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        240,
+        240
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select metric, value from dash.v_pipeline_health;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "dtbPg01",
+          "name": "dtb-n8n-ingest"
+        }
+      }
+    },
+    {
+      "id": "839275ab-dcda-4087-b347-7b594c8caa6d",
+      "name": "Apply rules",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        240
+      ],
+      "parameters": {
+        "jsCode": "const h={}; for(const it of $input.all()) h[it.json.metric]=it.json.value;\nconst out=[]; const add=(sev,wf,message)=>out.push({json:{severity:sev,workflow:wf,message,url:''}});\nif(Number(h.sync_lag_minutes)>30) add('warn','WF-01','Dữ liệu nạp trễ hơn 30 phút (mốc PostHog đã cũ)');\nif(Number(h.unprocessed_raw_events)>20000) add('warn','WF-02','Hơn 20.000 event thô chưa được xử lý');\nif(Number(h.rejected_events_24h)>50) add('warn','WF-01','Hơn 50 event bị từ chối trong 24 giờ qua');\nfor(const k of Object.keys(h)) if(k.startsWith('last_run_status:') && String(h[k]).startsWith('error')) add('error',k.split(':')[1],'Lần chạy gần nhất báo lỗi: '+k.split(':')[1]);\nreturn out;"
+      }
+    },
+    {
+      "id": "8b26eaef-3f4f-4063-8476-5ec7a1183799",
+      "name": "Dedupe and log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        720,
+        120
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "insert into ops.alert_log(severity,workflow,message) select $1,$2,$3 where not exists (select 1 from ops.alert_log where message = $3 and created_at > now() - interval '6 hours') returning severity, workflow, message;",
+        "options": {
+          "queryReplacement": "={{ [$json.severity,$json.workflow,$json.message] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "dtbPg01",
+          "name": "dtb-n8n-ingest"
+        }
+      }
+    },
+    {
+      "id": "e2c94fc7-163b-49ca-92a0-90c499d3b064",
+      "name": "Send email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        960,
+        120
+      ],
+      "parameters": {
+        "fromEmail": "1111akhoa1111@gmail.com",
+        "toEmail": "1111akhoa1111@gmail.com",
+        "subject": "={{ '[Northern heatmap] ' + $json.severity.toUpperCase() + ' — ' + $json.workflow }}",
+        "emailFormat": "text",
+        "text": "={{ $json.message }}",
+        "options": {}
+      },
+      "credentials": {
+        "smtp": {
+          "id": "nhmSmtp01",
+          "name": "nhm-alert-smtp"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "On workflow error": {
+      "main": [
+        [
+          {
+            "node": "Format error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format error": {
+      "main": [
+        [
+          {
+            "node": "Dedupe and log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every 15 min": {
+      "main": [
+        [
+          {
+            "node": "Health check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Health check": {
+      "main": [
+        [
+          {
+            "node": "Apply rules",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply rules": {
+      "main": [
+        [
+          {
+            "node": "Dedupe and log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dedupe and log": {
+      "main": [
+        [
+          {
+            "node": "Send email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Ho_Chi_Minh",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": true
+  },
+  "tags": [
+    {
+      "name": "northern-heatmap"
+    },
+    {
+      "name": "prod"
+    }
+  ],
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
