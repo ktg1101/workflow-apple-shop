@@ -1,0 +1,272 @@
+{
+  "id": "nhmWf02Transform",
+  "name": "NHM | WF-02 Transform and aggregate",
+  "nodes": [
+    {
+      "id": "3627e572-70a9-439b-9347-4c0b004269d3",
+      "name": "Called by WF-01",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "5c5cdead-06d9-42be-9573-474a7011d4cf",
+      "name": "Manual run",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        160
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "5786a123-f88a-463c-8df7-74d056728e31",
+      "name": "Transform batch",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        260,
+        80
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select core.transform_raw_events(5000) as r;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "dtbPg01",
+          "name": "dtb-n8n-ingest"
+        }
+      }
+    },
+    {
+      "id": "9bd086e6-c464-4fe6-a277-8b711a8ab2bf",
+      "name": "More rows?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        520,
+        80
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "d8a2b0de-0689-41bd-b768-1de1655f86a5",
+              "leftValue": "={{ $json.r.processed }}",
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              },
+              "rightValue": 0
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "8c306b0b-7a54-40a9-a44f-682b2dd94503",
+      "name": "Collect range",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        780,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Gộp min_date/max_date từ mọi lần lặp của 'Transform batch'\nlet min=null,max=null,total=0;\nfor(let i=0;i<5000;i++){\n  let items;\n  try{ items=$('Transform batch').all(0,i); }catch(e){ break; }\n  if(!items||!items.length) break;\n  for(const it of items){\n    const r=it.json.r||{};\n    total+=Number(r.processed||0);\n    if(r.min_date && (!min||r.min_date<min)) min=r.min_date;\n    if(r.max_date && (!max||r.max_date>max)) max=r.max_date;\n  }\n}\nif(!min||!max) return [];   // không có gì để xử lý: kết thúc sớm\nreturn [{json:{min_date:min,max_date:max,total}}];"
+      }
+    },
+    {
+      "id": "ec056389-e3ab-4492-a2e7-4c44c3d6b501",
+      "name": "Refresh daily metrics",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1040,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select analytics.refresh_daily_metrics($1::date,$2::date) as r;",
+        "options": {
+          "queryReplacement": "={{ [$json.min_date,$json.max_date] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "dtbPg01",
+          "name": "dtb-n8n-ingest"
+        }
+      }
+    },
+    {
+      "id": "e9a246fe-4111-45ad-8db8-545dd5d92d8c",
+      "name": "Refresh product metrics",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1300,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select analytics.refresh_product_metrics($1::date,$2::date) as r;",
+        "options": {
+          "queryReplacement": "={{ [$('Collect range').first().json.min_date,$('Collect range').first().json.max_date] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "dtbPg01",
+          "name": "dtb-n8n-ingest"
+        }
+      }
+    },
+    {
+      "id": "b85e01b4-796d-48ee-a4c5-a6114efaa7f5",
+      "name": "Log run",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1560,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "insert into ops.pipeline_runs(workflow,status,finished_at,records,detail) values ('WF-02','ok',now(),$1::int,$2::jsonb);",
+        "options": {
+          "queryReplacement": "={{ [$('Collect range').first().json.total, JSON.stringify({range:[$('Collect range').first().json.min_date,$('Collect range').first().json.max_date]})] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "dtbPg01",
+          "name": "dtb-n8n-ingest"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Called by WF-01": {
+      "main": [
+        [
+          {
+            "node": "Transform batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual run": {
+      "main": [
+        [
+          {
+            "node": "Transform batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transform batch": {
+      "main": [
+        [
+          {
+            "node": "More rows?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "More rows?": {
+      "main": [
+        [
+          {
+            "node": "Transform batch",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Collect range",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Collect range": {
+      "main": [
+        [
+          {
+            "node": "Refresh daily metrics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Refresh daily metrics": {
+      "main": [
+        [
+          {
+            "node": "Refresh product metrics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Refresh product metrics": {
+      "main": [
+        [
+          {
+            "node": "Log run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Ho_Chi_Minh",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": true,
+    "errorWorkflow": "nhmWf05Alert"
+  },
+  "tags": [
+    {
+      "name": "northern-heatmap"
+    },
+    {
+      "name": "prod"
+    }
+  ],
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
