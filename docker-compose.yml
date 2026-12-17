@@ -1,0 +1,207 @@
+name: n8n-user-lab
+
+# Biến môi trường dùng chung cho WordPress & WP-CLI
+x-wp-env: &wp-env
+  WORDPRESS_DB_HOST: db
+  WORDPRESS_DB_USER: ${WP_DB_USER}
+  WORDPRESS_DB_PASSWORD: ${WP_DB_PASSWORD}
+  WORDPRESS_DB_NAME: ${WP_DB_NAME}
+  # Cho phép truy cập WP bằng nhiều host (localhost:8080 từ máy bạn, "wordpress" từ container)
+  WORDPRESS_CONFIG_EXTRA: |
+    if (isset($$_SERVER['HTTP_HOST'])) {
+      define('WP_HOME', 'http://' . $$_SERVER['HTTP_HOST']);
+      define('WP_SITEURL', 'http://' . $$_SERVER['HTTP_HOST']);
+    }
+    define('WP_ENVIRONMENT_TYPE', 'local');
+  WP_LAB_TOKEN: ${WP_LAB_TOKEN}
+  POSTHOG_PROJECT_API_KEY: ${POSTHOG_PROJECT_API_KEY:-}
+  POSTHOG_INGEST_HOST: ${POSTHOG_INGEST_HOST:-https://us.i.posthog.com}
+  POSTHOG_ENABLE_HEATMAPS: ${POSTHOG_ENABLE_HEATMAPS:-true}
+
+# Kết nối n8n -> PostgreSQL nội bộ (metadata của n8n; dùng chung cho n8n và n8n-import)
+x-n8n-db: &n8n-db
+  # Key mã hoá credential: BẮT BUỘC cố định và giống nhau ở n8n và n8n-import.
+  # Nếu thiếu, import:credentials báo "No active encryption key found".
+  N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Hãy đặt N8N_ENCRYPTION_KEY trong .env (openssl rand -hex 32)}
+  DB_TYPE: postgresdb
+  DB_POSTGRESDB_HOST: postgres
+  DB_POSTGRESDB_PORT: 5432
+  DB_POSTGRESDB_DATABASE: ${PG_DB}
+  DB_POSTGRESDB_USER: ${PG_USER}
+  DB_POSTGRESDB_PASSWORD: ${PG_PASSWORD}
+
+services:
+  # ---------- PostgreSQL (database nội bộ của n8n, KHÔNG phải Supabase) ----------
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${PG_DB}
+      POSTGRES_USER: ${PG_USER}
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER} -d ${PG_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # ---------- WordPress stack ----------
+  db:
+    image: mariadb:11
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: ${WP_DB_NAME}
+      MARIADB_USER: ${WP_DB_USER}
+      MARIADB_PASSWORD: ${WP_DB_PASSWORD}
+      MARIADB_ROOT_PASSWORD: ${WP_DB_ROOT_PASSWORD}
+    volumes:
+      - db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  wordpress:
+    image: wordpress:6-php8.3-apache
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      <<: *wp-env
+    ports:
+      - "8080:80"
+    volumes:
+      - wp_data:/var/www/html
+      # PostHog + Heatmap tracking, REST route /lab/v1/users
+      - ./wordpress/mu-plugins:/var/www/html/wp-content/mu-plugins:ro
+
+  # Chạy 1 lần: cài WordPress, bật đăng ký user, tạo bài viết mẫu
+  wp-init:
+    image: wordpress:cli-php8.3
+    user: "33:33"            # cùng uid với www-data của image wordpress
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+      wordpress:
+        condition: service_started
+    environment:
+      <<: *wp-env
+      HOME: /tmp
+      WP_PUBLIC_URL: http://localhost:8080
+      WP_ADMIN_USER: ${WP_ADMIN_USER}
+      WP_ADMIN_PASSWORD: ${WP_ADMIN_PASSWORD}
+      WP_ADMIN_EMAIL: ${WP_ADMIN_EMAIL}
+    volumes:
+      - wp_data:/var/www/html
+      - ./wordpress/init.sh:/init.sh:ro
+    entrypoint: ["/bin/sh", "/init.sh"]
+
+  # ---------- Sinh dữ liệu giả (Faker) ----------
+  faker-service:
+    build: ./faker-service
+    restart: unless-stopped
+    ports:
+      - "8001:8000"
+
+  # ---------- Trình duyệt tự động (Playwright) ----------
+  playwright-service:
+    build: ./playwright-service
+    restart: unless-stopped
+    init: true
+    ipc: host                 # Chromium cần shared memory đủ lớn
+    depends_on:
+      - wordpress
+    environment:
+      WP_INTERNAL_URL: http://wordpress
+      WP_PUBLIC_URL: http://localhost:8080
+      POSTHOG_PROJECT_API_KEY: ${POSTHOG_PROJECT_API_KEY:-}
+      POSTHOG_INGEST_HOST: ${POSTHOG_INGEST_HOST:-https://us.i.posthog.com}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # nếu tự host PostHog trên máy
+    ports:
+      - "8002:8000"
+
+  # ---------- n8n ----------
+  # Chạy 1 lần trước khi n8n khởi động (tránh 2 tiến trình cùng ghi DB):
+  #   1) tạo credential "Supabase Postgres" từ biến môi trường SUPABASE_DB_*
+  #   2) import toàn bộ workflow trong ./n8n/workflows
+  n8n-import:
+    image: n8nio/n8n:latest     # nên ghim phiên bản cụ thể khi dùng thật
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        node /scripts/init-credentials.js &&
+        n8n import:credentials --input=/tmp/credentials.json &&
+        rm -f /tmp/credentials.json &&
+        n8n import:workflow --separate --input=/import
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *n8n-db
+      SUPABASE_DB_HOST: ${SUPABASE_DB_HOST:?Hãy đặt SUPABASE_DB_HOST trong .env}
+      SUPABASE_DB_PORT: ${SUPABASE_DB_PORT:-5432}
+      SUPABASE_DB_NAME: ${SUPABASE_DB_NAME:-postgres}
+      SUPABASE_DB_USER: ${SUPABASE_DB_USER:?Hãy đặt SUPABASE_DB_USER trong .env}
+      SUPABASE_DB_PASSWORD: ${SUPABASE_DB_PASSWORD:?Hãy đặt SUPABASE_DB_PASSWORD trong .env}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/import:ro
+      - ./n8n/scripts:/scripts:ro
+
+  n8n:
+    image: n8nio/n8n:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      n8n-import:
+        condition: service_completed_successfully
+      wp-init:
+        condition: service_completed_successfully
+      faker-service:
+        condition: service_started
+      playwright-service:
+        condition: service_started
+    ports:
+      - "5678:5678"
+    environment:
+      <<: *n8n-db
+      GENERIC_TIMEZONE: Asia/Ho_Chi_Minh
+      TZ: Asia/Ho_Chi_Minh
+      N8N_SECURE_COOKIE: "false"                 # chỉ dùng local (http)
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"      # cho phép $env trong expression
+      WP_LAB_TOKEN: ${WP_LAB_TOKEN}
+      POSTHOG_API_HOST: ${POSTHOG_API_HOST:-https://us.posthog.com}
+      POSTHOG_PROJECT_ID: ${POSTHOG_PROJECT_ID:-}
+      POSTHOG_PERSONAL_API_KEY: ${POSTHOG_PERSONAL_API_KEY:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - n8n_data:/home/node/.n8n
+
+  # ---------- Metabase (tuỳ chọn): docker compose --profile bi up -d ----------
+  # Kết nối tới Supabase bằng role chỉ-đọc bi_reader (xem supabase/migrations/002_roles.sql)
+  metabase:
+    image: metabase/metabase:latest
+    profiles: ["bi"]
+    restart: unless-stopped
+    environment:
+      MB_DB_FILE: /metabase-data/metabase.db     # H2 file: đủ cho lab, dùng Postgres riêng khi production
+    ports:
+      - "3000:3000"
+    volumes:
+      - metabase_data:/metabase-data
+
+volumes:
+  pg_data:
+  db_data:
+  wp_data:
+  n8n_data:
+  metabase_data:

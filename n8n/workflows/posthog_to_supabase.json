@@ -1,0 +1,330 @@
+{
+  "id": "labPosthogToSupabase",
+  "name": "PostHog -> Supabase (raw -> core -> analytics) every 5 min",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "labPosthogToSupabase"
+  },
+  "nodes": [
+    {
+      "id": "p1",
+      "name": "Every 5 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "p2",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "p3",
+      "name": "Get watermark",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        240,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "supabasePg01",
+          "name": "Supabase Postgres"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT extract(epoch FROM raw.get_watermark('posthog_hogql'))::bigint AS from_ts, extract(epoch FROM now() - interval '2 minutes')::bigint AS to_ts;",
+        "options": {}
+      }
+    },
+    {
+      "id": "p4",
+      "name": "Build HogQL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        100
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Build an incremental HogQL query: (watermark - overlap, now - lag]\nconst { from_ts, to_ts } = $input.first().json;\nconst LIMIT = 10000;          // rows per run; raise or loop if you have more than this per 5 minutes\nconst OVERLAP_SEC = 300;      // re-read 5 min; duplicates are dropped by event_uuid\nconst NAMED = ['$pageview', '$pageleave', '$autocapture', '$identify', '$rageclick', '$dead_click'];\nconst list = NAMED.map(e => \"'\" + e + \"'\").join(',');\nconst query =\n  'SELECT toString(uuid), event, distinct_id, toUnixTimestamp(timestamp), properties ' +\n  'FROM events ' +\n  'WHERE timestamp > fromUnixTimestamp(' + (Number(from_ts) - OVERLAP_SEC) + ') ' +\n  'AND timestamp <= fromUnixTimestamp(' + Number(to_ts) + ') ' +\n  \"AND (event IN (\" + list + \") OR startsWith(event, 'lab_')) \" +\n  'ORDER BY timestamp ASC LIMIT ' + LIMIT;\nreturn [{ json: { body: { query: { kind: 'HogQLQuery', query } }, from_ts: Number(from_ts), to_ts: Number(to_ts), limit: LIMIT } }];"
+      }
+    },
+    {
+      "id": "p5",
+      "name": "PostHog: HogQL Query",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        100
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.POSTHOG_API_HOST + '/api/projects/' + $env.POSTHOG_PROJECT_ID + '/query/' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $env.POSTHOG_PERSONAL_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 120000
+        }
+      }
+    },
+    {
+      "id": "p6",
+      "name": "Normalize events",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        100
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// HogQL rows -> [{uuid,event,distinct_id,timestamp,properties}]\nconst meta = $('Build HogQL').first().json;\nconst rows = $input.first().json.results || [];\nconst events = rows.map(r => {\n  let props = r[4];\n  if (typeof props === 'string') { try { props = JSON.parse(props); } catch (e) { props = {}; } }\n  return { uuid: r[0], event: r[1], distinct_id: r[2],\n           timestamp: new Date(Number(r[3]) * 1000).toISOString(), properties: props || {} };\n});\n// A full page means there may be more: only advance the watermark to the last row we actually got.\nlet windowEnd = meta.to_ts;\nif (rows.length >= meta.limit) windowEnd = Number(rows[rows.length - 1][3]);\nreturn [{ json: {\n  events_json: JSON.stringify(events),\n  window_start: new Date(meta.from_ts * 1000).toISOString(),\n  window_end: new Date(windowEnd * 1000).toISOString(),\n  fetched: events.length,\n} }];"
+      }
+    },
+    {
+      "id": "p7",
+      "name": "Ingest raw events",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1200,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "supabasePg01",
+          "name": "Supabase Postgres"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT raw.ingest_posthog_events($1::jsonb, $2::timestamptz, $3::timestamptz) AS result;",
+        "options": {
+          "queryReplacement": "={{ [ $json.events_json, $json.window_start, $json.window_end ] }}"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "id": "p8",
+      "name": "Transform to core",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1440,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "supabasePg01",
+          "name": "Supabase Postgres"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT core.transform_raw_events(50000) AS result;",
+        "options": {}
+      }
+    },
+    {
+      "id": "p9",
+      "name": "Aggregate analytics",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1680,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "supabasePg01",
+          "name": "Supabase Postgres"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT analytics.refresh_daily_metrics(nullif($1, '')::date, nullif($2, '')::date) AS result;",
+        "options": {
+          "queryReplacement": "={{ [ $json.result.min_date || '', $json.result.max_date || '' ] }}"
+        }
+      }
+    },
+    {
+      "id": "e1",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        420
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "e2",
+      "name": "Log error",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        240,
+        420
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "supabasePg01",
+          "name": "Supabase Postgres"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO raw.ingestion_logs (source, status, error_message, finished_at) VALUES ('posthog_hogql', 'error', $1, now());",
+        "options": {
+          "queryReplacement": "={{ [ (($json.execution && $json.execution.error && $json.execution.error.message) || 'unknown error') + ' @ ' + (($json.execution && $json.execution.lastNodeExecuted) || '?') ] }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every 5 minutes": {
+      "main": [
+        [
+          {
+            "node": "Get watermark",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Get watermark",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get watermark": {
+      "main": [
+        [
+          {
+            "node": "Build HogQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build HogQL": {
+      "main": [
+        [
+          {
+            "node": "PostHog: HogQL Query",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PostHog: HogQL Query": {
+      "main": [
+        [
+          {
+            "node": "Normalize events",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize events": {
+      "main": [
+        [
+          {
+            "node": "Ingest raw events",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ingest raw events": {
+      "main": [
+        [
+          {
+            "node": "Transform to core",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transform to core": {
+      "main": [
+        [
+          {
+            "node": "Aggregate analytics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Log error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

@@ -1,0 +1,259 @@
+{
+  "id": "labUserCollector01",
+  "name": "User Lab - Faker + Playwright + WordPress + PostHog -> Supabase",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "nodes": [
+    {
+      "id": "n1",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "n2",
+      "name": "Faker: Generate Users",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "http://faker-service:8000/users",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "n",
+              "value": "5"
+            },
+            {
+              "name": "locale",
+              "value": "vi_VN"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "n3",
+      "name": "Playwright: Register & Browse",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        460,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://playwright-service:8000/run",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ users: $json.users, concurrency: 5 }) }}",
+        "options": {
+          "timeout": 900000
+        }
+      }
+    },
+    {
+      "id": "n4",
+      "name": "Wait for PostHog ingest",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        700,
+        0
+      ],
+      "webhookId": "5c1f7a52-2b6e-4c0e-9d3a-1a2b3c4d5e6f",
+      "parameters": {
+        "amount": 10,
+        "unit": "seconds"
+      }
+    },
+    {
+      "id": "n5",
+      "name": "WordPress: List Users",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        940,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "http://wordpress/?rest_route=/lab/v1/users",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Lab-Token",
+              "value": "={{ $env.WP_LAB_TOKEN }}"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "n6",
+      "name": "PostHog: List Persons",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1180,
+        0
+      ],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.POSTHOG_API_HOST + '/api/projects/' + $env.POSTHOG_PROJECT_ID + '/persons/' }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "limit",
+              "value": "100"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $env.POSTHOG_PERSONAL_API_KEY }}"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "n7",
+      "name": "Build Run Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1420,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Merge Faker + Playwright + WordPress + PostHog by lower-cased email -> one payload for Supabase\nconst fakerUsers = $('Faker: Generate Users').first().json.users || [];\nconst pw         = $('Playwright: Register & Browse').first().json || {};\nconst pwResults  = pw.results || [];\nconst wpUsers    = $('WordPress: List Users').first().json.users || [];\nconst phPersons  = $input.first().json.results || [];   // empty if PostHog is not configured / errored\n\nconst lc = (v) => String(v || '').toLowerCase();\nconst byEmail = (arr) => Object.fromEntries(arr.map(x => [lc(x.email), x]));\nconst pwMap = byEmail(pwResults);\nconst wpMap = byEmail(wpUsers);\nconst phMap = {};\nfor (const p of phPersons) {\n  const keys = [...(p.distinct_ids || []), p.properties && p.properties.email].filter(Boolean);\n  keys.forEach(k => { phMap[lc(k)] = p; });\n}\n\nconst rows = fakerUsers.map(u => {\n  const k = lc(u.email);\n  const r = pwMap[k] || {};\n  const w = wpMap[k] || {};\n  const p = phMap[k] || {};\n  return {\n    email: u.email, username: u.username, first_name: u.first_name, last_name: u.last_name,\n    phone: u.phone, city: u.city, job: u.job, birthdate: u.birthdate || null,\n    persona: u.persona || null, device: u.device || null, plan: u.plan || null,\n    utm_source: u.utm_source || null, utm_campaign: u.utm_campaign || null,\n    register_status: r.register_status || 'not_run', register_error: r.register_error || null,\n    pages_visited: r.pages_visited ?? null, interactions_sent: r.interactions ?? null,\n    posthog_loaded: r.posthog_loaded ?? null, tracking_ok: r.tracking_ok ?? null,\n    wp_user_id: w.id ?? null, wp_registered: w.registered || null,\n    wp_role: Array.isArray(w.roles) ? w.roles.join('|') : (w.roles || null),\n    posthog_person_id: p.uuid || p.id || null, posthog_created_at: p.created_at || null,\n    posthog_distinct_ids: (p.distinct_ids || []).join('|') || null,\n  };\n});\n\nconst run = {\n  n8n_execution_id: $execution.id,\n  requested_users: fakerUsers.length,\n  registered: rows.filter(r => r.register_status === 'registered').length,\n  failed: rows.filter(r => r.register_status !== 'registered').length,\n  tracking_ok: rows.filter(r => r.tracking_ok === true).length,\n  wp_users_found: wpUsers.length,\n  ph_persons_found: phPersons.length,\n  duration_sec: pw.duration_sec ?? null,\n};\nreturn [{ json: { run, rows } }];"
+      }
+    },
+    {
+      "id": "n8",
+      "name": "Supabase: Save Run",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1660,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "supabasePg01",
+          "name": "Supabase Postgres"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab.ingest_user_run($1::jsonb) AS result;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json) ] }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Faker: Generate Users",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Faker: Generate Users": {
+      "main": [
+        [
+          {
+            "node": "Playwright: Register & Browse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Playwright: Register & Browse": {
+      "main": [
+        [
+          {
+            "node": "Wait for PostHog ingest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait for PostHog ingest": {
+      "main": [
+        [
+          {
+            "node": "WordPress: List Users",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WordPress: List Users": {
+      "main": [
+        [
+          {
+            "node": "PostHog: List Persons",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PostHog: List Persons": {
+      "main": [
+        [
+          {
+            "node": "Build Run Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Run Payload": {
+      "main": [
+        [
+          {
+            "node": "Supabase: Save Run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}
